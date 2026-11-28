@@ -9,9 +9,10 @@
 //
 // - Wraps window.fetch and XMLHttpRequest (the player uses XHR).
 // - When a response arrives from the playback API (URL with '/drive/media/'
-//   and 'playback'), parses the JSON and extracts the progressive link
-//   (itag 18, else 22, else the first one). Quality selection is unchanged
-//   in this PR (a quality picker is planned separately).
+//   and 'playback'), parses the JSON and forwards ALL progressive
+//   transcodes (itag + URL each), so the content script can offer a
+//   quality choice. The default pick stays itag 18 (360p, the option for
+//   transcription), else 22, else the first one.
 // - It never touches the DOM and never opens anything. The captured URL is
 //   bound to the file the player actually requested: the file ID is
 //   captured when the request starts — from the request URL
@@ -76,20 +77,25 @@
     return url.indexOf('/drive/media/') !== -1 && url.indexOf('playback') !== -1;
   }
 
-  // Extract the progressive link from a playback API response.
-  function pickProgressive(json) {
+  // List every progressive transcode in a playback API response, as
+  // { itag, url } pairs. Only entries with a usable URL are listed; the
+  // content script validates the URLs again before offering them. If the
+  // response carries no progressive list, fall back to the recursive
+  // search for a single itag-18 link (kept from v1.0 for odd responses).
+  function listProgressive(json) {
     var fsd = json && json.mediaStreamingData && json.mediaStreamingData.formatStreamingData;
     var prog = (fsd && fsd.progressiveTranscodes) || [];
-    var want = [18, 22];
-    for (var k = 0; k < want.length; k++) {
-      for (var i = 0; i < prog.length; i++) {
-        if (String(prog[i].itag) === String(want[k]) && prog[i].url) {
-          return prog[i].url;
-        }
+    var list = [];
+    for (var i = 0; i < prog.length; i++) {
+      var itag = prog[i] && prog[i].itag;
+      var url = prog[i] && prog[i].url;
+      if ((typeof itag === 'number' || typeof itag === 'string') &&
+          String(itag) !== '' && typeof url === 'string' && url) {
+        list.push({ itag: itag, url: url });
       }
     }
-    if (prog.length && prog[0].url) {
-      return prog[0].url;
+    if (list.length) {
+      return list;
     }
     var found = null;
     (function walk(o) {
@@ -106,13 +112,30 @@
         }
       }
     })(json);
-    return found;
+    return found ? [{ itag: 18, url: found }] : [];
+  }
+
+  // The default format: itag 18 (360p, the transcription option) when
+  // present, else 22, else the first one listed.
+  function pickDefault(formats) {
+    var want = [18, 22];
+    for (var k = 0; k < want.length; k++) {
+      for (var i = 0; i < formats.length; i++) {
+        if (String(formats[i].itag) === String(want[k])) {
+          return formats[i];
+        }
+      }
+    }
+    return formats[0] || null;
   }
 
   // Forward a capture to the content script. The fileId was captured
   // when the request started; a capture without one cannot be attributed
-  // to a video, so it is dropped.
-  function postCapture(fileId, url, jsonText) {
+  // to a video, so it is dropped. `formats` is the full list of
+  // progressive transcodes ({ itag, url }); `url` is the default pick
+  // (itag 18, else 22, else the first), kept so a receiver that only
+  // understands a single link still works.
+  function postCapture(fileId, formats, url, jsonText) {
     if (!fileId) {
       return;
     }
@@ -121,6 +144,7 @@
       type: 'playback',
       fileId: fileId,
       url: url || null,
+      formats: formats || [],
       jsonText: jsonText || null
     }, window.location.origin);
   }
@@ -145,21 +169,22 @@
   }
 
   function handleResponse(fileId, json, jsonText) {
-    var video = null;
+    var formats = [];
     try {
-      video = pickProgressive(json);
+      formats = listProgressive(json);
     } catch (e) {
-      video = null;
+      formats = [];
     }
-    if (video) {
-      postCapture(fileId, video, null);
+    if (formats.length) {
+      var def = pickDefault(formats);
+      postCapture(fileId, formats, def ? def.url : null, null);
       return;
     }
     // No link: forward the response anyway when it comes from the playback
     // API (it has mediaStreamingData). The content script only offers the
     // JSON fallback when it has no video URL for the current file.
     if (json && json.mediaStreamingData) {
-      postCapture(fileId, null, jsonText || JSON.stringify(json));
+      postCapture(fileId, [], null, jsonText || JSON.stringify(json));
     }
   }
 

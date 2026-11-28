@@ -763,6 +763,199 @@ async function testErrorStateLifecycle() {
   check('error then navigate: error gone after navigation', !c4.button());
 }
 
+// --- PR 3: progressive video quality selection ---
+
+function selectEl(c) {
+  return c.isoDocument.getElementById('drive-video-downloader-quality');
+}
+function selectOptions(c) {
+  const sel = selectEl(c);
+  if (!sel) { return null; }
+  return (sel.children || []).map(o => ({ value: o.value, text: o.textContent }));
+}
+function chooseQuality(c, itag) {
+  const sel = selectEl(c);
+  if (!sel) { return false; }
+  sel.value = String(itag);
+  if (typeof sel.onchange === 'function') { sel.onchange(); }
+  return true;
+}
+const GV = (itag, file) => 'https://rr1---sn-abc123.googlevideo.com/videoplayback?itag=' + itag + '&file=' + file;
+function multiJson(transcodes) {
+  return { mediaStreamingData: { formatStreamingData: { progressiveTranscodes: transcodes } } };
+}
+
+async function testQualitySelectorMultiple() {
+  // Response lists 720p first: the selector still shows ascending order
+  // and defaults to 360p (itag 18, the transcription option).
+  const json = multiJson([
+    { itag: 22, mimeType: 'video/mp4', url: GV(22, 'A') },
+    { itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') }
+  ]);
+  const c = freshCtx(json);
+  playViaXHR(c, FILE_A, json);
+  await tick();
+  const opts = selectOptions(c);
+  check('quality: selector lists both real qualities ascending', !!opts && opts.length === 2 && opts[0].text === '360p' && opts[0].value === '18' && opts[1].text === '720p' && opts[1].value === '22', JSON.stringify(opts));
+  const sel = selectEl(c);
+  check('quality: default selection is 360p (itag 18)', !!sel && sel.value === '18', sel ? sel.value : 'no select');
+  c.button().click();
+  check('quality: click with the default opens itag 18', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=18') !== -1, JSON.stringify(c.openedUrls));
+  check('quality: click still opens with _blank + noopener,noreferrer', c.openedTargets[0] === '_blank' && c.openedFeatures[0].indexOf('noopener') !== -1 && c.openedFeatures[0].indexOf('noreferrer') !== -1, JSON.stringify(c.openedFeatures));
+}
+
+async function testQualitySelectorChoose720() {
+  const json = multiJson([
+    { itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') },
+    { itag: 22, mimeType: 'video/mp4', url: GV(22, 'A') }
+  ]);
+  const c = freshCtx(json);
+  playViaXHR(c, FILE_A, json);
+  await tick();
+  check('quality choose 720p: selector is present', chooseQuality(c, 22));
+  c.button().click();
+  check('quality choose 720p: click opens itag 22, never 18', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=22') !== -1 && c.openedUrls[0].indexOf('itag=18') === -1, JSON.stringify(c.openedUrls));
+}
+
+async function testQualitySelectorThreeFormats() {
+  const json = multiJson([
+    { itag: 37, mimeType: 'video/mp4', url: GV(37, 'A') },
+    { itag: 22, mimeType: 'video/mp4', url: GV(22, 'A') },
+    { itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') }
+  ]);
+  const c = freshCtx(json);
+  playViaXHR(c, FILE_A, json);
+  await tick();
+  const opts = selectOptions(c);
+  check('quality 3 formats: selector lists 360p, 720p, 1080p ascending', !!opts && opts.length === 3 && opts.map(o => o.text).join(',') === '360p,720p,1080p', JSON.stringify(opts));
+  check('quality 3 formats: default is still 360p', !!selectEl(c) && selectEl(c).value === '18');
+  chooseQuality(c, 37);
+  c.button().click();
+  check('quality 3 formats: choosing 1080p opens itag 37', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=37') !== -1, JSON.stringify(c.openedUrls));
+}
+
+async function testQualitySelectorSingleFormat() {
+  for (const [label, itag] of [['only 720p', 22], ['only 360p', 18]]) {
+    const json = multiJson([{ itag, mimeType: 'video/mp4', url: GV(itag, 'A') }]);
+    const c = freshCtx(json);
+    playViaXHR(c, FILE_A, json);
+    await tick();
+    const btn = c.button();
+    check('quality single (' + label + '): Download button appears', !!btn && btn.textContent.indexOf('Download video') !== -1);
+    check('quality single (' + label + '): no selector is shown', !selectEl(c));
+    btn.click();
+    check('quality single (' + label + '): click opens the only format', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=' + itag) !== -1, JSON.stringify(c.openedUrls));
+  }
+}
+
+async function testQualitySelectorNoProgressive() {
+  const noLink = { mediaStreamingData: { formatStreamingData: { progressiveTranscodes: [] } } };
+  const c = freshCtx(noLink);
+  playViaXHR(c, FILE_A, noLink);
+  await tick();
+  const btn = c.button();
+  check('quality none: JSON fallback button appears instead', !!btn && btn.textContent.indexOf('Save response.json') !== -1);
+  check('quality none: no selector is shown', !selectEl(c));
+}
+
+async function testQualitySelectionResetsOnNavigation() {
+  const multiA = multiJson([
+    { itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') },
+    { itag: 22, mimeType: 'video/mp4', url: GV(22, 'A') }
+  ]);
+  const c = freshCtx(multiA);
+  playViaXHR(c, FILE_A, multiA);
+  await tick();
+  check('quality reset A->B: selector present for A', chooseQuality(c, 22));
+  // B has only 360p: the selection must reset to B's only format.
+  c.navigate(FILE_B);
+  await tick();
+  const only18B = multiJson([{ itag: 18, mimeType: 'video/mp4', url: GV(18, 'B') }]);
+  playViaXHR(c, FILE_B, only18B);
+  await tick();
+  check('quality reset A->B: no selector for B (single format)', !selectEl(c));
+  c.button().click();
+  check('quality reset A->B: click opens B itag 18, never A itag 22', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=18') !== -1 && c.openedUrls[0].indexOf('file=B') !== -1, JSON.stringify(c.openedUrls));
+
+  // And the other way: B has only 720p, which becomes its (only) option.
+  const c2 = freshCtx(multiA);
+  playViaXHR(c2, FILE_A, multiA);
+  await tick();
+  chooseQuality(c2, 22);
+  c2.navigate(FILE_B);
+  await tick();
+  const only22B = multiJson([{ itag: 22, mimeType: 'video/mp4', url: GV(22, 'B') }]);
+  playViaXHR(c2, FILE_B, only22B);
+  await tick();
+  check('quality reset A->B (720p only): no selector for B', !selectEl(c2));
+  c2.button().click();
+  check('quality reset A->B (720p only): click opens B itag 22', c2.openedUrls.length === 1 && c2.openedUrls[0].indexOf('itag=22') !== -1 && c2.openedUrls[0].indexOf('file=B') !== -1, JSON.stringify(c2.openedUrls));
+}
+
+async function testQualitySelectionResetsOnNewCapture() {
+  const multi = multiJson([
+    { itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') },
+    { itag: 22, mimeType: 'video/mp4', url: GV(22, 'A') }
+  ]);
+  const c = freshCtx(multi);
+  playViaXHR(c, FILE_A, multi);
+  await tick();
+  chooseQuality(c, 22);
+  // A second capture for the same file lists only 360p now: the old
+  // 720p choice must not survive.
+  const only18 = multiJson([{ itag: 18, mimeType: 'video/mp4', url: GV(18, 'A') }]);
+  playViaXHR(c, FILE_A, only18);
+  await tick();
+  check('quality new capture: selector is gone after a single-format capture', !selectEl(c));
+  c.button().click();
+  check('quality new capture: click opens itag 18', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=18') !== -1, JSON.stringify(c.openedUrls));
+}
+
+async function testForgedFormats() {
+  const good18 = { itag: 18, url: GV(18, 'A') };
+  // A forged message mixing an evil URL with a real one: only the real
+  // googlevideo format is offered, so no selector appears.
+  const c = freshCtx(fixtureA);
+  c.deliverMessage({ data: { source: 'drive-video-downloader-hook', type: 'playback', fileId: FILE_A, url: good18.url, formats: [{ itag: 22, url: 'https://evil.example/videoplayback?itag=22' }, good18], jsonText: null }, origin: c.isoLocation.origin, source: c.isoWindow });
+  await tick();
+  check('forged formats: evil URL is dropped, only the real format is offered', !!c.button() && !selectEl(c));
+  c.button().click();
+  check('forged formats: click opens the real itag 18 only', c.openedUrls.length === 1 && c.openedUrls[0].indexOf('itag=18') !== -1, JSON.stringify(c.openedUrls));
+
+  // formats is not an array: the whole message is invalid.
+  const c2 = freshCtx(fixtureA);
+  c2.deliverMessage({ data: { source: 'drive-video-downloader-hook', type: 'playback', fileId: FILE_A, url: good18.url, formats: 'itag 22', jsonText: null }, origin: c2.isoLocation.origin, source: c2.isoWindow });
+  await tick();
+  check('forged formats: non-array formats invalidates the message', !c2.button() && c2.openedUrls.length === 0);
+
+  // Entry with a non-numeric itag is dropped; the valid entry remains.
+  const c3 = freshCtx(fixtureA);
+  c3.deliverMessage({ data: { source: 'drive-video-downloader-hook', type: 'playback', fileId: FILE_A, url: good18.url, formats: [{ itag: 'high', url: GV(22, 'A') }, good18], jsonText: null }, origin: c3.isoLocation.origin, source: c3.isoWindow });
+  await tick();
+  check('forged formats: entry with a non-numeric itag is dropped', !!c3.button() && !selectEl(c3));
+  c3.button().click();
+  check('forged formats: click still opens the valid itag 18', c3.openedUrls.length === 1 && c3.openedUrls[0].indexOf('itag=18') !== -1, JSON.stringify(c3.openedUrls));
+
+  // Formats for another file are ignored entirely.
+  const c4 = freshCtx(fixtureA);
+  c4.deliverMessage({ data: { source: 'drive-video-downloader-hook', type: 'playback', fileId: FILE_B, url: GV(22, 'B'), formats: [{ itag: 22, url: GV(22, 'B') }], jsonText: null }, origin: c4.isoLocation.origin, source: c4.isoWindow });
+  await tick();
+  check('forged formats: formats for another file are ignored', !c4.button() && c4.openedUrls.length === 0);
+}
+
+async function testQualitySelectorErrorState() {
+  const c = freshCtx(fixtureA);
+  const xhr = new c.mainSandbox.XMLHttpRequest();
+  xhr.open('GET', playbackUrl(FILE_A));
+  xhr.send();
+  xhr.status = 403;
+  xhr.responseText = '{}';
+  xhr._load();
+  await tick();
+  const btn = c.button();
+  check('quality error state: error is shown, no selector', !!btn && btn.textContent.indexOf("Couldn't detect the video (403)") !== -1 && !selectEl(c));
+}
+
 (async () => {
   await testXHR();
   await testFetch();
@@ -785,6 +978,15 @@ async function testErrorStateLifecycle() {
   await testXHRJsonResponseTypeNull();
   await testCaptureErrorsFetch();
   await testErrorStateLifecycle();
+  await testQualitySelectorMultiple();
+  await testQualitySelectorChoose720();
+  await testQualitySelectorThreeFormats();
+  await testQualitySelectorSingleFormat();
+  await testQualitySelectorNoProgressive();
+  await testQualitySelectionResetsOnNavigation();
+  await testQualitySelectionResetsOnNewCapture();
+  await testForgedFormats();
+  await testQualitySelectorErrorState();
   console.log('\nResult: ' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })();

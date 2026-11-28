@@ -22,7 +22,11 @@
 //   the page's calls.)
 // - The button is only shown once a URL for the current file arrives, and
 //   the click handler re-checks the file ID at click time, so even a click
-//   racing a navigation cannot open a stale URL.
+//   racing a navigation cannot open a stale URL. When the capture lists
+//   more than one progressive format, a compact quality selector appears
+//   next to the button; the default is itag 18 (360p, the transcription
+//   option) when present. The selection belongs to the video: navigating
+//   away resets it to the new video's default.
 //
 // Message validation: a message is accepted only when it comes from this
 // same window and origin, has the expected marker and type, and carries a
@@ -63,8 +67,100 @@
   }
 
   var lastFileId = currentFileId();
-  var captured = null; // { fileId, url } for the current file, or null
+  var captured = null; // { fileId, formats, selectedItag } for the current file, or null
   var fallback = null; // { fileId, jsonText } for the current file, or null
+
+  // Quality labels and ordering for the progressive formats the hook
+  // forwards. Only itags Google actually serves progressively are listed
+  // here; an unknown itag is shown as "itag N" and sorts after the known
+  // ones. The order in the selector is ascending by quality.
+  var QUALITY_LABEL = {
+    17: '144p', 36: '240p', 18: '360p', 43: '360p', 34: '360p',
+    35: '480p', 59: '480p', 22: '720p', 37: '1080p', 38: '3072p'
+  };
+  var QUALITY_RANK = {
+    17: 144, 36: 240, 18: 360, 43: 360, 34: 360,
+    35: 480, 59: 480, 22: 720, 37: 1080, 38: 3072
+  };
+  function qualityLabel(itag) {
+    return QUALITY_LABEL[itag] || ('itag ' + itag);
+  }
+  function qualityRank(itag) {
+    var r = QUALITY_RANK[itag];
+    return typeof r === 'number' ? r : Infinity;
+  }
+  // The default format: itag 18 (360p, the transcription option) when
+  // present, else 22, else the lowest quality listed.
+  function defaultItag(formats) {
+    for (var k = 0; k < [18, 22].length; k++) {
+      var want = [18, 22][k];
+      for (var i = 0; i < formats.length; i++) {
+        if (formats[i].itag === want) {
+          return want;
+        }
+      }
+    }
+    return formats.length ? formats[0].itag : null;
+  }
+
+  // Normalise the formats of a validated 'playback' message into the
+  // list the selector offers: { itag, url, label }, sorted ascending by
+  // quality, de-duplicated by itag, and only with URLs that pass the
+  // allowlist — so a forged message can never add an option for another
+  // site, and invented qualities for this file are dropped unless their
+  // URL is a real googlevideo link. Messages without a formats list
+  // (older hook, or a hand-made one) fall back to the single `url`
+  // field, with the itag read from its query string when present.
+  function normalizeFormats(data) {
+    var out = [];
+    var seen = {};
+    function add(itag, url) {
+      if (typeof itag !== 'number' || isNaN(itag)) {
+        return;
+      }
+      if (typeof url !== 'string' || !url || !parsePlaybackUrl(url)) {
+        return;
+      }
+      if (seen[itag]) {
+        return;
+      }
+      seen[itag] = true;
+      out.push({ itag: itag, url: url, label: qualityLabel(itag) });
+    }
+    if (Array.isArray(data.formats)) {
+      for (var i = 0; i < data.formats.length; i++) {
+        var f = data.formats[i];
+        if (!f || typeof f !== 'object') {
+          continue;
+        }
+        var itag = typeof f.itag === 'number' ? f.itag :
+          (typeof f.itag === 'string' && /^[0-9]+$/.test(f.itag) ? parseInt(f.itag, 10) : NaN);
+        add(itag, f.url);
+      }
+    } else if (typeof data.url === 'string' && data.url) {
+      var itagFromUrl = NaN;
+      try {
+        var q = new URL(data.url).searchParams.get('itag');
+        if (q && /^[0-9]+$/.test(q)) {
+          itagFromUrl = parseInt(q, 10);
+        }
+      } catch (e) {}
+      if (!isNaN(itagFromUrl)) {
+        add(itagFromUrl, data.url);
+      } else if (parsePlaybackUrl(data.url)) {
+        out.push({ itag: null, url: data.url, label: 'Video' });
+      }
+    }
+    out.sort(function (a, b) {
+      var ra = a.itag === null ? Infinity : qualityRank(a.itag);
+      var rb = b.itag === null ? Infinity : qualityRank(b.itag);
+      if (ra !== rb) {
+        return ra - rb;
+      }
+      return (a.itag || 0) - (b.itag || 0);
+    });
+    return out;
+  }
 
   function hideButton() {
     var box = document.getElementById('drive-video-downloader-box');
@@ -162,6 +258,49 @@
     return 'The video could not be detected. Try reloading the page.';
   }
 
+  // Keep the quality selector in sync with the formats of the current
+  // video. It is rebuilt on every capture (so a stale option list can
+  // never survive a new capture or a navigation) and only shown when
+  // there is more than one format to choose from — a single format needs
+  // no selector, and the box keeps its old layout. Appended after the
+  // note; the click handler below reads the selection live.
+  function syncQualitySelect() {
+    var box = document.getElementById('drive-video-downloader-box');
+    if (!box) {
+      return;
+    }
+    var old = document.getElementById('drive-video-downloader-quality');
+    if (old && old.remove) {
+      old.remove();
+    }
+    if (!captured || !captured.formats || captured.formats.length <= 1) {
+      return;
+    }
+    var sel = document.createElement('select');
+    sel.id = 'drive-video-downloader-quality';
+    sel.style.cssText = 'width:100%;margin-top:8px;padding:6px;font-size:14px;' +
+      'border:1px solid #dadce0;border-radius:6px;background:#fff;color:#222;';
+    for (var i = 0; i < captured.formats.length; i++) {
+      var opt = document.createElement('option');
+      opt.value = String(captured.formats[i].itag);
+      opt.textContent = captured.formats[i].label;
+      sel.appendChild(opt);
+    }
+    sel.value = String(captured.selectedItag);
+    sel.onchange = function () {
+      // The selection belongs to the video on screen: ignore changes
+      // that arrive after a navigation.
+      if (!captured || captured.fileId !== currentFileId()) {
+        return;
+      }
+      var v = parseInt(sel.value, 10);
+      if (!isNaN(v)) {
+        captured.selectedItag = v;
+      }
+    };
+    box.appendChild(sel);
+  }
+
   function showButton(mode, payload) {
     var box = document.getElementById('drive-video-downloader-box');
     if (!box) {
@@ -188,13 +327,27 @@
       btnEl.textContent = '⬇ Download video';
       btnEl.disabled = false;
       noteEl.textContent = 'Click to open the video in a new tab, then download it from the player (⋮ → Download).';
+      syncQualitySelect();
       btnEl.onclick = function () {
         // Re-check at click time: a navigation racing the click must not
-        // open the previous video's URL.
+        // open the previous video's URL. Open the URL of the format
+        // selected in the quality selector right now.
         if (!captured || captured.fileId !== currentFileId()) {
           return;
         }
-        openPlaybackUrl(captured.url);
+        var fmt = null;
+        for (var i = 0; i < captured.formats.length; i++) {
+          if (captured.formats[i].itag === captured.selectedItag) {
+            fmt = captured.formats[i];
+            break;
+          }
+        }
+        if (!fmt && captured.formats.length) {
+          fmt = captured.formats[0];
+        }
+        if (fmt) {
+          openPlaybackUrl(fmt.url);
+        }
       };
     } else if (mode === 'error') {
       // A failed capture is visible instead of silent: a disabled button
@@ -204,10 +357,12 @@
       btnEl.disabled = true;
       noteEl.textContent = errorNoteText(payload);
       btnEl.onclick = null;
+      syncQualitySelect();
     } else {
       btnEl.textContent = '⬇ Save response.json';
       btnEl.disabled = false;
       noteEl.textContent = 'No download link found in the response. Save this file to inspect it.';
+      syncQualitySelect();
       btnEl.onclick = function () {
         if (!fallback || fallback.fileId !== currentFileId()) {
           return;
@@ -235,6 +390,9 @@
       return false;
     }
     if (data.url !== null && typeof data.url !== 'string') {
+      return false;
+    }
+    if (data.formats !== undefined && data.formats !== null && !Array.isArray(data.formats)) {
       return false;
     }
     if (data.jsonText !== null && typeof data.jsonText !== 'string') {
@@ -280,13 +438,17 @@
     if (data.fileId !== currentFileId()) {
       return;
     }
-    // Only offer URLs that pass the allowlist (https + googlevideo host).
-    // Anything else is rejected here, at receipt, so the button never
-    // offers it; the open point re-checks anyway (defence in depth).
-    if (typeof data.url === 'string' && data.url && parsePlaybackUrl(data.url)) {
-      captured = { fileId: data.fileId, url: data.url };
+    // Only offer formats that pass the allowlist (https + googlevideo
+    // host). Anything else is rejected here, at receipt, so the button
+    // never offers it; the open point re-checks anyway (defence in
+    // depth). The selection starts at the default for this video (itag
+    // 18 when present) and is reset on every new capture, so a quality
+    // picked for one video never carries over to the next.
+    var formats = normalizeFormats(data);
+    if (formats.length) {
+      captured = { fileId: data.fileId, formats: formats, selectedItag: defaultItag(formats) };
       fallback = null;
-      showButton('video', data.url);
+      showButton('video');
       return;
     }
     // No link for this video: only offer the JSON fallback when there is
