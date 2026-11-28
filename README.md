@@ -48,10 +48,13 @@ one the player makes.
   `googlevideo.com.evil.com` are rejected) and opens them with
   `noopener,noreferrer`.
 - When a response arrives from the playback API (URL containing
-  `/drive/media/` and `playback`), it extracts the progressive link: itag 18
-  (360p with audio), else 22 (720p), else the first progressive transcode,
-  with a recursive fallback. It then shows a fixed **⬇ Download video**
-  button; clicking it (a user gesture) opens the link in a new tab.
+  `/drive/media/` and `playback`), it forwards every progressive
+  transcode it finds (itag + URL each). It then shows a fixed
+  **⬇ Download video** button; clicking it (a user gesture) opens the
+  link in a new tab. The default quality is itag 18 (360p with audio)
+  when available, else 22 (720p), else the lowest listed. When more
+  than one quality is available, a compact selector appears next to
+  the button so you can pick another one before clicking.
 - If the response carries no link, the button downloads the response as
   `response.json` instead, so you can inspect it.
 - If the player's request fails, the button area shows a short error state
@@ -98,14 +101,14 @@ extension keeps working.
 - `background.js` — service worker: re-injects the hook and the content
   script when the page loads.
 - `hook.js` — the capture hook (MAIN world): observes the player's
-  requests and forwards the progressive link with its file ID, forwards
-  capture failures as structured errors, and notifies the content script
-  of SPA navigation.
+  requests and forwards all progressive formats with their file IDs,
+  forwards capture failures as structured errors, and notifies the
+  content script of SPA navigation.
 - `content.js` — the content script (isolated world): per-video state,
   navigation handling (hook notification, `popstate`, 1 s poller
-  fallback), message validation, the button and its error states, and the
-  single place that opens a captured URL (googlevideo allowlist,
-  `noopener`/`noreferrer`).
+  fallback), message validation, the button, its error states and the
+  quality selector, and the single place that opens a captured URL
+  (googlevideo allowlist, `noopener`/`noreferrer`).
 - `test/` — Node tests with a stubbed browser (separate MAIN and isolated
   worlds, bridged only by `postMessage`) and an anonymized playback
   fixture. Run with `node test/test-extension.js`.
