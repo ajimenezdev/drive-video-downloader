@@ -3,7 +3,7 @@
 A small Chrome extension (Manifest V3) that adds a **download button** to
 Google Drive video pages.
 
-![Download button on a Drive video page](screenshots/button.png)
+![Download button with the quality selector on a Drive video page](screenshots/button.png)
 
 Google Drive lets you watch shared videos but the owner can disable
 downloading. If you can play a video, this extension surfaces the
@@ -12,6 +12,8 @@ on the page to open it — from there, the player's own menu (⋮ → Download)
 saves the file.
 
 ![Video opened in a new tab, ready to download](screenshots/video-tab.png)
+
+*Screenshots are staged: the real extension running on a mock Drive viewer, not a real Drive page.*
 
 ## How it works
 
